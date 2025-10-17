@@ -2,11 +2,10 @@
 # seqmnist_ka_lyapunov.py
 # Empirical test of the Lyapunov→KA predictor on sequential MNIST.
 # Multi-step training + (frozen / re-linearized) predictor + adjoint CLVs + overlap weights
-# + loss/logits NTK + orientation-aware subspace mixing (with damping).
+# + loss/logits NTK + orientation-aware subspace mixing (skew/offdiag) with damping
+# + time-weighted linear response (denominator weighting option).
 
-
-#python seqmnist_ka_lyapunov.py --batch 32 --hidden 64 --gain 1.10 --rank 2 --eta 1e-5 --normalize-grad batchT --kernel-type loss --overlap-weights --orientation-aware --mixing-damp 0.6 --target-rel-step 6e-5 --rel-step-max 1.5e-4 --num-steps 200 --predictor relin --relin-interval 2 --time-stride 2
-
+#python seqmnist_ka_lyapunov.py --batch 32 --hidden 64 --gain 1.10 --rank 2 --eta 1e-5 --normalize-grad batchT --kernel-type loss --overlap-weights --orientation-aware --mixing-damp 0.6 --mixing-mode skew --time-weighting denom --target-rel-step 6e-5 --rel-step-max 1.5e-4 --num-steps 200 --predictor relin --relin-interval 2 --time-stride 2
 
 import os
 # Optional: helps some Windows/Python stacks with MKL/OpenMP
@@ -59,7 +58,9 @@ class ExpCfg:
     relin_interval: int = 50
     kernel_type: str = "logits"       # 'logits' or 'loss'
     orientation_aware: bool = False   # enable subspace-mixing response
-    mixing_damp: float = 1.0          # β in M = I + 0.5 β R_off
+    mixing_damp: float = 1.0          # β in M = I + 0.5 β G
+    mixing_mode: str = "skew"         # 'skew' or 'offdiag'
+    time_weighting: str = "denom"     # 'none' or 'denom'
     seed: int = 123
     outdir: str = "outputs"
 
@@ -270,23 +271,36 @@ def lam_from_local_gammas(J, h, Vt, Wt, cfg: ModelCfg, r=2, time_stride=1):
         lam[k] = s / max(1, cnt)
     return lam.astype(np.float32)
 
-def predict_delta_lambda(J, h, Vt, Wt, dJ, cfg: ModelCfg, r=2, time_stride=1):
+def predict_delta_lambda(J, h, Vt, Wt, dJ, cfg: ModelCfg, r=2, time_stride=1, weighting="none"):
+    """
+    Time-weighted first-order prediction of Δλ_k.
+    weighting='denom' uses sum_k |w_k^T A v_k| as local weight; 'none' is uniform.
+    """
     steps = sorted(Vt.keys())
     dlam = np.zeros((r,), dtype=np.float64)
-    cnt = 0
+    wsum = 0.0
     for idx, t in enumerate(steps[:-1]):
         t1 = steps[idx+1]
         Dphi_t = dphi(h[t]).astype(np.float32)
+
+        Av = np.zeros((r,), dtype=np.float64)
+        dAv = np.zeros((r,), dtype=np.float64)
         for k in range(r):
             v = Vt[t][:, k]
             w_next = Wt[t1][:, k]
-            Av = A_times_X(J, Dphi_t, v[:, None], cfg.dt).squeeze()
-            denom = float(w_next @ Av)
-            dAv = cfg.dt * (dJ @ (Dphi_t * v))
-            num = float(w_next @ dAv)
-            dlam[k] += num / (denom if abs(denom) > 1e-20 else np.sign(denom)*1e-20)
-        cnt += 1
-    dlam /= max(1, cnt)
+            Av_k = A_times_X(J, Dphi_t, v[:, None], cfg.dt).squeeze()
+            Av[k]  = float(w_next @ Av_k)
+            dAv[k] = float(w_next @ (cfg.dt * (dJ @ (Dphi_t * v))))
+
+        wt = float(np.sum(np.abs(Av))) + 1e-20 if weighting == "denom" else 1.0
+
+        for k in range(r):
+            denom = Av[k]
+            dlam[k] += wt * (dAv[k] / (denom if abs(denom) > 1e-20 else np.sign(denom)*1e-20))
+        wsum += wt
+
+    if wsum > 0:
+        dlam /= wsum
     return dlam.astype(np.float32)
 
 def lr_scale_estimate(J, h, Vt, Wt, dJ, cfg: ModelCfg, r=1):
@@ -305,17 +319,19 @@ def lr_scale_estimate(J, h, Vt, Wt, dJ, cfg: ModelCfg, r=1):
             vals.append(abs(num) / (abs(denom) + 1e-20))
     return float(np.mean(vals)) if len(vals) else 0.0
 
-def mode_response_matrix(J, h, Vt, Wt, dJ, cfg: ModelCfg, r=2):
+def mode_response_matrix(J, h, Vt, Wt, dJ, cfg: ModelCfg, r=2, weighting="none"):
     """
-    r x r first-order response matrix capturing mode mixing (orientation changes).
-    Diagonals: Δλ_k; off-diagonals: w_ell^T δA v_k / (w_ell^T A v_ell - w_k^T A v_k).
+    r x r time-weighted first-order response matrix for subspace mixing.
+    Diagonals: local Δλ_k contributions (not used in mixing generator).
+    Off-diagonals: first-order invariant-subspace mixing terms.
     """
     steps = sorted(Vt.keys())
     R = np.zeros((r, r), dtype=np.float64)
-    cnt = 0
+    wsum = 0.0
     for idx, t in enumerate(steps[:-1]):
         t1 = steps[idx+1]
         Dphi_t = dphi(h[t]).astype(np.float32)
+
         Av = np.zeros((r,), dtype=np.float64)
         dAv = np.zeros((r,), dtype=np.float64)
         for k in range(r):
@@ -324,9 +340,12 @@ def mode_response_matrix(J, h, Vt, Wt, dJ, cfg: ModelCfg, r=2):
             Av_k = A_times_X(J, Dphi_t, v[:, None], cfg.dt).squeeze()
             Av[k]  = float(w_next @ Av_k)
             dAv[k] = float(w_next @ (cfg.dt * (dJ @ (Dphi_t * v))))
-        # fill
+
+        wt = float(np.sum(np.abs(Av))) + 1e-20 if weighting == "denom" else 1.0
+
+        # accumulate diagonal (Δλ) and off-diagonal mixing
         for k in range(r):
-            R[k, k] += dAv[k] / (Av[k] if abs(Av[k]) > 1e-20 else np.sign(Av[k])*1e-20)
+            R[k, k] += wt * (dAv[k] / (Av[k] if abs(Av[k]) > 1e-20 else np.sign(Av[k])*1e-20))
             for ell in range(r):
                 if ell == k:
                     continue
@@ -336,10 +355,12 @@ def mode_response_matrix(J, h, Vt, Wt, dJ, cfg: ModelCfg, r=2):
                 v_k = Vt[t][:, k]
                 w_ell_next = Wt[t1][:, ell]
                 num = float(w_ell_next @ (cfg.dt * (dJ @ (Dphi_t * v_k))))
-                R[ell, k] += num / denom
-        cnt += 1
-    if cnt > 0:
-        R /= cnt
+                R[ell, k] += wt * (num / denom)
+
+        wsum += wt
+
+    if wsum > 0:
+        R /= wsum
     return R.astype(np.float32)
 
 
@@ -485,8 +506,8 @@ def run(cfgM: ModelCfg, cfgT: TrainCfg, cfgE: ExpCfg):
     # current weights start equal to init and will be refreshed at re-linearizations
     weights_cur = weights_init.copy()
 
-    # vs0 (initial "core") with per-mode stabilization
-    m0 = np.array([np.max(lam_init[:,k]) for k in range(r_use)], dtype=np.float32)  # fixed reference
+    # vs0 (initial "core") with per-mode stabilization; m0 is fixed reference for all steps
+    m0 = np.array([np.max(lam_init[:,k]) for k in range(r_use)], dtype=np.float32)
     vs0 = [weights_init[:,k] * np.exp(0.5*(lam_init[:,k] - m0[k])) for k in range(r_use)]
 
     # Predictor state
@@ -540,13 +561,15 @@ def run(cfgM: ModelCfg, cfgT: TrainCfg, cfgE: ExpCfg):
                            target_rel_step=cfgE.target_rel_step)
         rel_steps_series.append(float(np.linalg.norm(dJ) / (np.linalg.norm(J_cur) + 1e-20)))
 
-        # Predict Δλ for this step using current baseline CLVs
+        # Predict Δλ for this step using current baseline CLVs (time-weighted)
         dlam_block = np.zeros((U.shape[0], r_use), dtype=np.float32)
         for a in range(U.shape[0]):
             Vt_use = {t: V_base[a][t][:,:r_use] for t in V_base[a]}
             Wt_use = {t: W_base[a][t][:,:r_use] for t in W_base[a]}
-            dlam_block[a] = predict_delta_lambda(J_cur, h_base[a], Vt_use, Wt_use, dJ,
-                                                 cfgM_clv, r=r_use, time_stride=cfgE.time_stride)
+            dlam_block[a] = predict_delta_lambda(
+                J_cur, h_base[a], Vt_use, Wt_use, dJ, cfgM_clv,
+                r=r_use, time_stride=cfgE.time_stride, weighting=cfgE.time_weighting
+            )
 
         # Linear-response scale (quick sanity; use example 0)
         lr_scale = lr_scale_estimate(J_cur, h_base[0],
@@ -559,18 +582,25 @@ def run(cfgM: ModelCfg, cfgT: TrainCfg, cfgE: ExpCfg):
         # Update predicted exponents
         lam_pred = lam_pred + dlam_block
 
-        # Orientation-aware update for amplitudes (mode mixing)
+        # Orientation-aware update for amplitudes (subspace mixing)
         if cfgE.orientation_aware:
             if A_amp is None:
-                # (safety) initialize to weights only if not set yet
                 A_amp = np.stack([weights_cur[:,k] for k in range(r_use)], axis=1).astype(np.float32)
             for a in range(U.shape[0]):
                 Vt_use = {t: V_base[a][t][:,:r_use] for t in V_base[a]}
                 Wt_use = {t: W_base[a][t][:,:r_use] for t in W_base[a]}
-                Rmat = mode_response_matrix(J_cur, h_base[a], Vt_use, Wt_use, dJ, cfgM_clv, r=r_use)
-                # Keep only off-diagonal (pure rotation); diagonal Δλ stays in the exponent path
-                R_off = Rmat - np.diag(np.diag(Rmat))
-                Mmix = np.eye(r_use, dtype=np.float32) + 0.5 * cfgE.mixing_damp * R_off
+                Rmat = mode_response_matrix(
+                    J_cur, h_base[a], Vt_use, Wt_use, dJ, cfgM_clv,
+                    r=r_use, weighting=cfgE.time_weighting
+                )
+                # Build mixing generator
+                if cfgE.mixing_mode == "skew":
+                    # skew-symmetric (near-orthogonal) generator
+                    G = 0.5 * (Rmat - Rmat.T)
+                else:
+                    # raw off-diagonal
+                    G = Rmat - np.diag(np.diag(Rmat))
+                Mmix = np.eye(r_use, dtype=np.float32) + 0.5 * cfgE.mixing_damp * G
                 A_amp[a, :] = (Mmix @ A_amp[a, :]).astype(np.float32)
 
             # Predicted core vectors from mixed amplitudes + exponent drift (fixed reference m0)
@@ -681,6 +711,8 @@ if __name__ == "__main__":
     p.add_argument("--kernel-type", type=str, default="logits", choices=["logits","loss"])
     p.add_argument("--orientation-aware", action="store_true")
     p.add_argument("--mixing-damp", type=float, default=1.0)
+    p.add_argument("--mixing-mode", type=str, default="skew", choices=["skew","offdiag"])
+    p.add_argument("--time-weighting", type=str, default="denom", choices=["none","denom"])
     p.add_argument("--seed", type=int, default=123)
     p.add_argument("--outdir", type=str, default="outputs")
     args = p.parse_args()
@@ -701,5 +733,7 @@ if __name__ == "__main__":
                   kernel_type=args.kernel_type,
                   orientation_aware=args.orientation_aware,
                   mixing_damp=args.mixing_damp,
+                  mixing_mode=args.mixing_mode,
+                  time_weighting=args.time_weighting,
                   seed=args.seed, outdir=args.outdir)
     run(cfgM, cfgT, cfgE)
